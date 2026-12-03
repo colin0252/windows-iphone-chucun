@@ -14,6 +14,9 @@ targets:
     platform: iOS
     sources:
       - path: App
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
       - path: Shared
     dependencies:
       - target: FileProviderExt
@@ -49,6 +52,9 @@ targets:
     platform: iOS
     sources:
       - path: FileProviderExt
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
       - path: Shared
     settings:
       base:
