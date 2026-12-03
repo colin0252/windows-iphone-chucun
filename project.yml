@@ -1,0 +1,85 @@
+name: iPhoneDrive
+options:
+  bundleIdPrefix: com.colin
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+targets:
+  iPhoneDrive:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Shared
+    dependencies:
+      - target: FileProviderExt
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.colin.iphoneDrive
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGN_ENTITLEMENTS: App/App.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: iPhoneDrive
+        CFBundleIconName: AppIcon
+        NSLocalNetworkUsageDescription: 需要访问局域网内的电脑 WebDAV 服务
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSPhotoLibraryUsageDescription: 需要读取相册，把照片和视频备份到电脑
+        NSPhotoLibraryAddUsageDescription: 需要把下载的照片保存到相册
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+  FileProviderExt:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: FileProviderExt
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.colin.iphoneDrive.FileProviderExt
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGN_ENTITLEMENTS: FileProviderExt/FileProviderExt.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    info:
+      path: FileProviderExt/Info.plist
+      properties:
+        CFBundleDisplayName: iPhoneDrive
+        NSLocalNetworkUsageDescription: 需要访问局域网内的电脑 WebDAV 服务
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-nonui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
+          NSExtensionFileProviderSupportsEnumeration: true
+          NSExtensionFileProviderDocumentGroup: group.com.colin.iphonedrive
+schemes:
+  iPhoneDrive:
+    build:
+      targets:
+        iPhoneDrive: all
+    run:
+      config: Debug
+    archive:
+      config: Release
