@@ -645,3 +645,722 @@ struct TextInputSheet: View {
         .presentationDetents([.height(200)])
     }
 }
+
+// MARK: - 传输队列
+
+struct TransferTask: Identifiable {
+    enum Direction: Equatable {
+        case upload
+        case download
+    }
+
+    enum Status: Equatable {
+        case waiting
+        case running
+        case done
+        case failed
+    }
+
+    let id: UUID
+    let name: String
+    let direction: Direction
+    let remotePath: String
+    let serverName: String
+    var progress: Double
+    var status: Status
+    var message: String?
+    var savedURL: URL?
+
+    init(id: UUID = UUID(),
+         name: String,
+         direction: Direction,
+         remotePath: String,
+         serverName: String,
+         progress: Double = 0,
+         status: Status = .waiting,
+         message: String? = nil,
+         savedURL: URL? = nil) {
+        self.id = id
+        self.name = name
+        self.direction = direction
+        self.remotePath = remotePath
+        self.serverName = serverName
+        self.progress = progress
+        self.status = status
+        self.message = message
+        self.savedURL = savedURL
+    }
+}
+
+@MainActor
+final class TransferManager: ObservableObject {
+    @Published var tasks: [TransferTask] = []
+
+    func enqueueUpload(fileURL: URL, remotePath: String, server: Server) {
+        let task = TransferTask(name: fileURL.lastPathComponent,
+                                direction: .upload,
+                                remotePath: remotePath,
+                                serverName: server.name)
+        tasks.insert(task, at: 0)
+        Task {
+            await performUpload(id: task.id, fileURL: fileURL, remotePath: remotePath, server: server)
+        }
+    }
+
+    func enqueueDownload(entry: RemoteEntry, server: Server) {
+        let task = TransferTask(name: entry.name,
+                                direction: .download,
+                                remotePath: entry.path,
+                                serverName: server.name)
+        tasks.insert(task, at: 0)
+        Task {
+            await performDownload(id: task.id, entry: entry, server: server)
+        }
+    }
+
+    func clearFinished() {
+        tasks.removeAll { $0.status == .done || $0.status == .failed }
+    }
+
+    private func performUpload(id: UUID, fileURL: URL, remotePath: String, server: Server) async {
+        update(id) { $0.status = .running }
+        var temporaryURL: URL?
+        do {
+            let local = try copyToTemporary(fileURL)
+            temporaryURL = local
+            guard let client = WebDAVClient(baseURLString: server.baseURL,
+                                            username: server.username,
+                                            password: server.password) else {
+                throw WebDAVError.invalidURL
+            }
+            try await client.upload(fileURL: local, to: remotePath) { [weak self] value in
+                Task { @MainActor in
+                    self?.update(id) { $0.progress = value }
+                }
+            }
+            if let temporaryURL {
+                try? FileManager.default.removeItem(at: temporaryURL)
+            }
+            update(id) {
+                $0.status = .done
+                $0.progress = 1
+            }
+        } catch {
+            if let temporaryURL {
+                try? FileManager.default.removeItem(at: temporaryURL)
+            }
+            update(id) {
+                $0.status = .failed
+                $0.message = error.localizedDescription
+            }
+        }
+    }
+
+    private func performDownload(id: UUID, entry: RemoteEntry, server: Server) async {
+        update(id) { $0.status = .running }
+        do {
+            guard let client = WebDAVClient(baseURLString: server.baseURL,
+                                            username: server.username,
+                                            password: server.password) else {
+                throw WebDAVError.invalidURL
+            }
+            let documents = try FileManager.default.url(for: .documentDirectory,
+                                                        in: .userDomainMask,
+                                                        appropriateFor: nil,
+                                                        create: true)
+            let folder = documents.appendingPathComponent("下载", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let destination = uniqueDestination(in: folder, name: entry.name)
+            try await client.download(path: entry.path, to: destination)
+            update(id) {
+                $0.status = .done
+                $0.progress = 1
+                $0.savedURL = destination
+            }
+        } catch {
+            update(id) {
+                $0.status = .failed
+                $0.message = error.localizedDescription
+            }
+        }
+    }
+
+    private func update(_ id: UUID, _ change: (inout TransferTask) -> Void) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+        change(&tasks[index])
+    }
+
+    private func copyToTemporary(_ url: URL) throws -> URL {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessing {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Uploads", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let destination = folder.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
+        try FileManager.default.copyItem(at: url, to: destination)
+        return destination
+    }
+
+    private func uniqueDestination(in folder: URL, name: String) -> URL {
+        var candidate = folder.appendingPathComponent(name)
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        var index = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            let nextName = ext.isEmpty ? "\(base) (\(index))" : "\(base) (\(index)).\(ext)"
+            candidate = folder.appendingPathComponent(nextName)
+            index += 1
+        }
+        return candidate
+    }
+}
+
+struct TransfersView: View {
+    @EnvironmentObject private var transfers: TransferManager
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if transfers.tasks.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "arrow.up.arrow.down.circle")
+                            .font(.system(size: 48))
+                            .foregroundColor(.secondary)
+                        Text("还没有传输任务").foregroundColor(.secondary)
+                    }
+                } else {
+                    List {
+                        ForEach(transfers.tasks) { task in
+                            TransferRow(task: task)
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                }
+            }
+            .navigationTitle("传输")
+            .toolbar {
+                if !transfers.tasks.isEmpty {
+                    Button("清除已完成") {
+                        transfers.clearFinished()
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct TransferRow: View {
+    let task: TransferTask
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: task.direction == .upload ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                    .foregroundColor(task.direction == .upload ? .blue : .green)
+                Text(task.name).lineLimit(1)
+                Spacer()
+                statusView
+            }
+            if task.status == .running || task.status == .waiting {
+                ProgressView(value: task.progress)
+            }
+            HStack {
+                Text(task.remotePath)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                if task.status == .done, let url = task.savedURL {
+                    ShareLink(item: url) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            if let message = task.message, task.status == .failed {
+                Text(message)
+                    .font(.caption)
+                    .foregroundColor(.red)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var statusView: some View {
+        switch task.status {
+        case .waiting:
+            Text("等待").font(.caption).foregroundColor(.secondary)
+        case .running:
+            Text("\(Int(task.progress * 100))%").font(.caption).foregroundColor(.blue)
+        case .done:
+            Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+        case .failed:
+            Image(systemName: "exclamationmark.circle.fill").foregroundColor(.red)
+        }
+    }
+}
+
+// MARK: - 相册备份
+
+@MainActor
+final class PhotoBackupManager: ObservableObject {
+    @Published var isRunning = false
+    @Published var total = 0
+    @Published var finished = 0
+    @Published var failed = 0
+    @Published var currentName = ""
+    @Published var lastError: String?
+
+    private var worker: Task<Void, Never>?
+    private let uploadedKey = "iphoneDrive.uploadedAssets.v1"
+
+    func start(server: Server, folder: String) {
+        guard !isRunning else { return }
+        isRunning = true
+        total = 0
+        finished = 0
+        failed = 0
+        currentName = ""
+        lastError = nil
+        worker = Task { [weak self] in
+            guard let self else { return }
+            await self.run(server: server, folder: folder)
+        }
+    }
+
+    func stop() {
+        worker?.cancel()
+        worker = nil
+        isRunning = false
+    }
+
+    private func run(server: Server, folder: String) async {
+        defer { isRunning = false }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            lastError = "没有相册访问权限，请到 设置 > 隐私 > 照片 中开启"
+            return
+        }
+        guard let client = WebDAVClient(baseURLString: server.baseURL,
+                                        username: server.username,
+                                        password: server.password) else {
+            lastError = "服务器地址无效"
+            return
+        }
+        let remoteFolder = folder.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        do {
+            try await client.createFolderIfNeeded(remoteFolder)
+        } catch {
+            lastError = "创建远程文件夹失败：" + error.localizedDescription
+            return
+        }
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        let result = PHAsset.fetchAssets(with: options)
+        var assets: [PHAsset] = []
+        result.enumerateObjects { asset, _, _ in
+            assets.append(asset)
+        }
+        total = assets.count
+        var uploaded = Set(UserDefaults.standard.stringArray(forKey: uploadedKey) ?? [])
+        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "PhotoBackup")
+        defer {
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+            }
+        }
+        for asset in assets {
+            if Task.isCancelled { break }
+            let identifier = asset.localIdentifier
+            if uploaded.contains(identifier) {
+                finished += 1
+                continue
+            }
+            currentName = asset.creationDate.map { Self.dateFormatter.string(from: $0) } ?? "照片"
+            do {
+                let exported = try await Self.export(asset)
+                defer { try? FileManager.default.removeItem(at: exported.url) }
+                let remotePath = remoteFolder.isEmpty ? exported.name : remoteFolder + "/" + exported.name
+                try await client.upload(fileURL: exported.url, to: remotePath)
+                uploaded.insert(identifier)
+                UserDefaults.standard.set(Array(uploaded), forKey: uploadedKey)
+                finished += 1
+            } catch {
+                failed += 1
+                lastError = error.localizedDescription
+            }
+        }
+        currentName = ""
+    }
+
+    private static func export(_ asset: PHAsset) async throws -> (url: URL, name: String) {
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let resource = resources.first else {
+            throw NSError(domain: "iPhoneDrive", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法读取照片资源"])
+        }
+        let stamp = dateFormatter.string(from: asset.creationDate ?? Date())
+        let name = stamp + "_" + resource.originalFilename
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + "-" + name)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            PHAssetResourceManager.default().writeData(for: resource, toFile: destination, options: nil) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+        return (destination, name)
+    }
+
+    private static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        return formatter
+    }()
+}
+
+struct PhotoBackupView: View {
+    @EnvironmentObject private var store: ServerStore
+    @EnvironmentObject private var backup: PhotoBackupManager
+    @AppStorage("photoBackupFolder") private var folder = "iPhoneDrive"
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("目标") {
+                    HStack {
+                        Text("服务器")
+                        Spacer()
+                        Text(store.current?.name ?? "未选择")
+                            .foregroundColor(.secondary)
+                    }
+                    TextField("远程文件夹", text: $folder)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Section("进度") {
+                    if backup.isRunning || backup.total > 0 {
+                        ProgressView(value: Double(backup.finished),
+                                     total: Double(max(backup.total, 1)))
+                        HStack {
+                            Text("已备份 \(backup.finished)/\(backup.total)")
+                            Spacer()
+                            if backup.failed > 0 {
+                                Text("失败 \(backup.failed)").foregroundColor(.red)
+                            }
+                        }
+                        .font(.caption)
+                        if !backup.currentName.isEmpty {
+                            Text(backup.currentName)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        Text("待机").foregroundColor(.secondary)
+                    }
+                    if let error = backup.lastError {
+                        Text(error).font(.caption).foregroundColor(.red)
+                    }
+                }
+                Section {
+                    Button {
+                        if backup.isRunning {
+                            backup.stop()
+                        } else if let server = store.current {
+                            backup.start(server: server, folder: folder)
+                        }
+                    } label: {
+                        Text(backup.isRunning ? "停止备份" : "开始备份相册")
+                            .frame(maxWidth: .infinity)
+                            .foregroundColor(backup.isRunning ? .red : .blue)
+                    }
+                    .disabled(store.current == nil)
+                } footer: {
+                    Text("会跳过已经备份过的照片和视频。建议插上电源并保持 App 在前台。")
+                }
+            }
+            .navigationTitle("相册备份")
+        }
+    }
+}
+
+// MARK: - 设置
+
+struct SettingsView: View {
+    @EnvironmentObject private var store: ServerStore
+
+    @State private var showEditor = false
+    @State private var editingServer: Server?
+    @State private var message = ""
+    @State private var showMessage = false
+    @State private var domains: [NSFileProviderDomain] = []
+    @State private var working = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("服务器") {
+                    ForEach(store.servers) { server in
+                        Button {
+                            editingServer = server
+                            showEditor = true
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(server.name).foregroundColor(.primary)
+                                    Text(server.baseURL).font(.caption).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                if server.id == store.current?.id {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(.blue)
+                                }
+                            }
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                store.delete(server)
+                                refreshDomains()
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                    Button {
+                        editingServer = nil
+                        showEditor = true
+                    } label: {
+                        Label("添加服务器", systemImage: "plus.circle")
+                    }
+                }
+
+                Section("文件 App 集成") {
+                    if let server = store.current {
+                        Button {
+                            addCurrentToFiles(server)
+                        } label: {
+                            Label("把「\(server.name)」添加到文件 App", systemImage: "folder.badge.plus")
+                        }
+                        .disabled(working)
+                    }
+                    ForEach(domains, id: \.identifier.rawValue) { domain in
+                        HStack {
+                            Image(systemName: "folder")
+                            Text(domain.displayName)
+                            Spacer()
+                            Button("移除") {
+                                removeDomain(domain)
+                            }
+                            .foregroundColor(.red)
+                        }
+                    }
+                    Text("添加后打开「文件」App → 浏览 → 右上角 ••• → 编辑 → 打开对应的位置。若签名工具没有签 .appex，可能添加失败。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Section("Windows 电脑端") {
+                    Text("1. 安装 rclone（单文件 exe）\n2. 运行：\nrclone serve webdav \"X:\\Files\" --addr :8080 --user iphone --pass 你的密码\n3. 手机地址填 http://电脑IP:8080")
+                        .font(.caption)
+                        .textSelection(.enabled)
+                }
+
+                Section("关于") {
+                    HStack {
+                        Text("版本")
+                        Spacer()
+                        Text("1.0").foregroundColor(.secondary)
+                    }
+                    Text("iPhoneDrive · WebDAV 文件管理 + 相册备份")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("设置")
+            .sheet(isPresented: $showEditor) {
+                ServerEditorView(server: editingServer) { saved in
+                    store.upsert(saved)
+                    store.save()
+                    refreshDomains()
+                }
+            }
+            .alert("提示", isPresented: $showMessage) {
+                Button("好") {}
+            } message: {
+                Text(message)
+            }
+            .onAppear {
+                refreshDomains()
+            }
+        }
+    }
+
+    private func addCurrentToFiles(_ server: Server) {
+        working = true
+        FileProviderRegistrar.add(server: server) { result in
+            working = false
+            switch result {
+            case .success:
+                message = "已添加，请到「文件」App 里打开"
+            case .failure(let error):
+                message = "添加失败：" + error.localizedDescription
+            }
+            showMessage = true
+            refreshDomains()
+        }
+    }
+
+    private func removeDomain(_ domain: NSFileProviderDomain) {
+        FileProviderRegistrar.remove(domainID: domain.identifier.rawValue) { result in
+            if case .failure(let error) = result {
+                message = "移除失败：" + error.localizedDescription
+                showMessage = true
+            }
+            refreshDomains()
+        }
+    }
+
+    private func refreshDomains() {
+        FileProviderRegistrar.loadDomains { list in
+            domains = list
+        }
+    }
+}
+
+struct ServerEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let original: Server?
+    let onSave: (Server) -> Void
+
+    @State private var name: String
+    @State private var baseURL: String
+    @State private var username: String
+    @State private var password: String
+    @State private var remoteFolder: String
+    @State private var testing = false
+    @State private var testResult: String?
+
+    init(server: Server?, onSave: @escaping (Server) -> Void) {
+        self.original = server
+        self.onSave = onSave
+        _name = State(initialValue: server?.name ?? "")
+        _baseURL = State(initialValue: server?.baseURL ?? "http://")
+        _username = State(initialValue: server?.username ?? "")
+        _password = State(initialValue: server?.password ?? "")
+        _remoteFolder = State(initialValue: server?.remoteFolder ?? "iPhoneDrive")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("名称") {
+                    TextField("例如：我的电脑", text: $name)
+                }
+                Section("连接") {
+                    TextField("http://192.168.137.1:8080", text: $baseURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("用户名", text: $username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("密码", text: $password)
+                }
+                Section {
+                    Button {
+                        testConnection()
+                    } label: {
+                        HStack {
+                            Text("测试连接")
+                            if testing {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(testing || baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if let testResult {
+                        Text(testResult)
+                            .font(.caption)
+                            .foregroundColor(testResult.hasPrefix("连接成功") ? .green : .red)
+                    }
+                }
+                Section("相册备份") {
+                    TextField("远程文件夹", text: $remoteFolder)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+            }
+            .navigationTitle(original == nil ? "添加服务器" : "编辑服务器")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                        .disabled(baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func testConnection() {
+        guard let client = WebDAVClient(baseURLString: baseURL,
+                                        username: username,
+                                        password: password) else {
+            testResult = "地址格式不对"
+            return
+        }
+        testing = true
+        testResult = nil
+        Task {
+            do {
+                let count = try await client.testConnection()
+                testResult = "连接成功，根目录 \(count) 项"
+            } catch {
+                testResult = "连接失败：" + error.localizedDescription
+            }
+            testing = false
+        }
+    }
+
+    private func save() {
+        var server = original ?? Server()
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        server.name = trimmedName.isEmpty ? "我的电脑" : trimmedName
+        server.baseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        server.username = username
+        server.password = password
+        let trimmedFolder = remoteFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        server.remoteFolder = trimmedFolder.isEmpty ? "iPhoneDrive" : trimmedFolder
+        onSave(server)
+        dismiss()
+    }
+}
+
+// MARK: - 小工具
+
+extension Int64 {
+    var fileSizeText: String {
+        ByteCountFormatter.string(fromByteCount: self, countStyle: .file)
+    }
+}
+
+private let displayDateFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyy-MM-dd HH:mm"
+    return formatter
+}()
+
+func formatDate(_ date: Date) -> String {
+    displayDateFormatter.string(from: date)
+}
