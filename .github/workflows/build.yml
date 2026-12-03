@@ -94,13 +94,28 @@ jobs:
 
       - name: Build
         run: |
+          set -o pipefail
           xcodebuild -project iPhoneDrive.xcodeproj \
             -scheme iPhoneDrive \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath "$PWD/build" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee build.log
+
+      - name: Report errors
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo '--- 编译错误 error: ---'
+            grep -nE "error:" build.log | head -80 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            echo '--- 最后 40 行 ---'
+            tail -n 40 build.log
+          else
+            echo '::error::build.log 不存在，构建在更早阶段失败'
+          fi
 
       - name: Package IPA
         run: |
@@ -115,3 +130,4 @@ jobs:
         with:
           name: iPhoneDrive-IPA
           path: iPhoneDrive-unsigned.ipa
+

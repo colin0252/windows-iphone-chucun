@@ -156,7 +156,9 @@ struct WebDAVClient {
         do {
             try await createFolder(path)
         } catch {
-            if case WebDAVError.http(405) = error { return }
+            if let webdavError = error as? WebDAVError, case .http(405) = webdavError {
+                return
+            }
             throw error
         }
     }
