@@ -101,7 +101,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         }
         let parentPath = Self.path(for: itemTemplate.parentItemIdentifier)
         let newPath = Self.join(parentPath, itemTemplate.filename)
-        let isDirectory = itemTemplate.contentType.conforms(to: .folder)
+        let isDirectory = itemTemplate.contentType?.conforms(to: .folder) ?? false
         Task {
             do {
                 if let url, !isDirectory {
@@ -139,7 +139,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         let oldPath = Self.path(for: item.itemIdentifier)
         let newParentPath = Self.path(for: item.parentItemIdentifier)
         let newPath = Self.join(newParentPath, item.filename)
-        let isDirectory = item.contentType.conforms(to: .folder)
+        let isDirectory = item.contentType?.conforms(to: .folder) ?? false
         Task {
             do {
                 if oldPath != newPath {
