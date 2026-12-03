@@ -1,0 +1,117 @@
+name: Build iPhoneDrive IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Make App Icon
+        run: |
+          mkdir -p App/Assets.xcassets/AppIcon.appiconset
+          cat > App/Assets.xcassets/Contents.json <<'JSON'
+          {
+            "info" : { "author" : "xcode", "version" : 1 }
+          }
+          JSON
+          cat > /tmp/makeicon.swift <<'SWIFT'
+          import AppKit
+          import Foundation
+
+          let width = 1024
+          let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
+                                     pixelsWide: width,
+                                     pixelsHigh: width,
+                                     bitsPerSample: 8,
+                                     samplesPerPixel: 4,
+                                     hasAlpha: true,
+                                     isPlanar: false,
+                                     colorSpaceName: .deviceRGB,
+                                     bytesPerRow: 0,
+                                     bitsPerPixel: 0)!
+          NSGraphicsContext.saveGraphicsState()
+          NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+          let rect = NSRect(x: 0, y: 0, width: width, height: width)
+          let gradient = NSGradient(colors: [
+              NSColor(calibratedRed: 0.12, green: 0.36, blue: 0.93, alpha: 1),
+              NSColor(calibratedRed: 0.45, green: 0.25, blue: 0.90, alpha: 1)
+          ])!
+          gradient.draw(in: rect, angle: -45)
+
+          NSColor.white.withAlphaComponent(0.96).setFill()
+          NSBezierPath(roundedRect: NSRect(x: 170, y: 300, width: 684, height: 430),
+                       xRadius: 64, yRadius: 64).fill()
+          NSBezierPath(roundedRect: NSRect(x: 230, y: 690, width: 300, height: 90),
+                       xRadius: 36, yRadius: 36).fill()
+
+          NSColor(calibratedRed: 0.18, green: 0.34, blue: 0.90, alpha: 1).setStroke()
+          let shaft = NSBezierPath()
+          shaft.move(to: NSPoint(x: 512, y: 420))
+          shaft.line(to: NSPoint(x: 512, y: 590))
+          shaft.lineWidth = 44
+          shaft.lineCapStyle = .round
+          shaft.stroke()
+
+          let head = NSBezierPath()
+          head.move(to: NSPoint(x: 430, y: 515))
+          head.line(to: NSPoint(x: 512, y: 600))
+          head.line(to: NSPoint(x: 594, y: 515))
+          head.lineWidth = 44
+          head.lineCapStyle = .round
+          head.lineJoinStyle = .round
+          head.stroke()
+
+          NSGraphicsContext.restoreGraphicsState()
+          let png = rep.representation(using: .png, properties: [:])!
+          try! png.write(to: URL(fileURLWithPath: "AppIcon.png"))
+          SWIFT
+          swift /tmp/makeicon.swift
+          mv AppIcon.png App/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          cat > App/Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSON'
+          {
+            "images" : [
+              {
+                "filename" : "AppIcon.png",
+                "idiom" : "universal",
+                "platform" : "ios",
+                "size" : "1024x1024"
+              }
+            ],
+            "info" : { "author" : "xcode", "version" : 1 }
+          }
+          JSON
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build
+        run: |
+          xcodebuild -project iPhoneDrive.xcodeproj \
+            -scheme iPhoneDrive \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R "build/Build/Products/Release-iphoneos/iPhoneDrive.app" Payload/
+          zip -qry iPhoneDrive-unsigned.ipa Payload
+          ls -lh iPhoneDrive-unsigned.ipa
+          find Payload/iPhoneDrive.app -maxdepth 2 -name "*.appex" -print
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPhoneDrive-IPA
+          path: iPhoneDrive-unsigned.ipa
