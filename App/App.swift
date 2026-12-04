@@ -130,7 +130,8 @@ enum FileProviderRegistrar {
     }
 
     static func loadDomains(completion: @escaping ([NSFileProviderDomain]) -> Void) {
-        NSFileProviderManager.getDomains { domains, _ in
+        Task {
+            let domains = (try? await NSFileProviderManager.domains()) ?? []
             DispatchQueue.main.async {
                 completion(domains)
             }
