@@ -122,16 +122,59 @@ struct WebDAVClient {
 
     // MARK: 上传 / 下载
 
-    func download(path: String, to destination: URL) async throws {
-        let request = makeRequest("GET", path: path)
-        let (temporary, response) = try await URLSession.shared.download(for: request)
-        try Self.check(response)
+    /// 下载，支持进度回调与断点续传（用 HTTP Range + .part 临时文件）。
+    func download(path: String, to destination: URL, progress: ((Double) -> Void)? = nil) async throws {
         let manager = FileManager.default
         try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let partURL = destination.appendingPathExtension("part")
+
+        var existingBytes: Int64 = 0
+        if manager.fileExists(atPath: partURL.path) {
+            if let attrs = try? manager.attributesOfItem(atPath: partURL.path),
+               let number = attrs[.size] as? NSNumber {
+                existingBytes = number.int64Value
+            }
+        }
+
+        var request = makeRequest("GET", path: path)
+        if existingBytes > 0 {
+            request.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
+        }
+
+        let delegate = DownloadProgressDelegate(onProgress: progress)
+        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        let (temporary, response) = try await session.download(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            session.invalidateAndCancel()
+            throw WebDAVError.badResponse
+        }
+        let resuming = (http.statusCode == 206)
+        if !resuming && http.statusCode != 200 {
+            session.invalidateAndCancel()
+            throw WebDAVError.http(http.statusCode)
+        }
+        if !resuming {
+            existingBytes = 0
+            try? manager.removeItem(at: partURL)
+        }
+
+        if manager.fileExists(atPath: partURL.path) {
+            let handle = try FileHandle(forWritingTo: partURL)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            let data = try Data(contentsOf: temporary)
+            try handle.write(contentsOf: data)
+        } else {
+            try manager.moveItem(at: temporary, to: partURL)
+        }
+
         if manager.fileExists(atPath: destination.path) {
             try manager.removeItem(at: destination)
         }
-        try manager.moveItem(at: temporary, to: destination)
+        try manager.moveItem(at: partURL, to: destination)
+        progress?(1.0)
     }
 
     func upload(fileURL: URL, to path: String, progress: ((Double) -> Void)? = nil) async throws {
@@ -219,6 +262,24 @@ private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate {
                     totalBytesExpectedToSend: Int64) {
         guard totalBytesExpectedToSend > 0 else { return }
         onProgress?(Double(totalBytesSent) / Double(totalBytesExpectedToSend))
+    }
+}
+
+// MARK: - URLSession 下载进度
+
+private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, URLSessionDownloadDelegate {
+    private let onProgress: ((Double) -> Void)?
+    init(onProgress: ((Double) -> Void)?) { self.onProgress = onProgress }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {}
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        onProgress?(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
     }
 }
 
