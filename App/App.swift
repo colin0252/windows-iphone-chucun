@@ -41,7 +41,11 @@ final class ServerStore: ObservableObject {
     init() {
         if let data = UserDefaults.standard.data(forKey: serversKey),
            let decoded = try? JSONDecoder().decode([Server].self, from: data) {
-            servers = decoded
+            servers = decoded.map { server in
+                var copy = server
+                copy.password = Keychain.load(passwordFor: server.id.uuidString) ?? ""
+                return copy
+            }
         }
         if let raw = UserDefaults.standard.string(forKey: selectedKey),
            let id = UUID(uuidString: raw) {
@@ -61,7 +65,15 @@ final class ServerStore: ObservableObject {
     }
 
     func save() {
-        if let data = try? JSONEncoder().encode(servers) {
+        for server in servers {
+            Keychain.save(password: server.password, for: server.id.uuidString)
+        }
+        let sanitized = servers.map { server -> Server in
+            var copy = server
+            copy.password = ""
+            return copy
+        }
+        if let data = try? JSONEncoder().encode(sanitized) {
             UserDefaults.standard.set(data, forKey: serversKey)
         }
         UserDefaults.standard.set(selectedServerID?.uuidString, forKey: selectedKey)
@@ -80,6 +92,7 @@ final class ServerStore: ObservableObject {
     }
 
     func delete(_ server: Server) {
+        Keychain.delete(passwordFor: server.id.uuidString)
         servers.removeAll { $0.id == server.id }
         if selectedServerID == server.id {
             selectedServerID = servers.first?.id
@@ -146,6 +159,7 @@ struct iPhoneDriveApp: App {
     @StateObject private var store = ServerStore()
     @StateObject private var transfers = TransferManager()
     @StateObject private var backup = PhotoBackupManager()
+    @StateObject private var bookmarks = BookmarksStore()
 
     var body: some Scene {
         WindowGroup {
@@ -153,6 +167,7 @@ struct iPhoneDriveApp: App {
                 .environmentObject(store)
                 .environmentObject(transfers)
                 .environmentObject(backup)
+                .environmentObject(bookmarks)
                 .tint(Color(red: 0.18, green: 0.36, blue: 0.92))
         }
     }
@@ -182,11 +197,141 @@ struct RootView: View {
     }
 }
 
+// MARK: - 收藏与最近访问
+
+@MainActor
+final class BookmarksStore: ObservableObject {
+    @Published var favorites: [String] = []
+    @Published var recents: [String] = []
+
+    private let favKey = "iphoneDrive.favorites.v1"
+    private let recentKey = "iphoneDrive.recents.v1"
+    private let recentLimit = 20
+
+    init() {
+        favorites = UserDefaults.standard.stringArray(forKey: favKey) ?? []
+        recents = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
+    }
+
+    func isFavorite(_ path: String) -> Bool { favorites.contains(path) }
+
+    func toggleFavorite(_ path: String) {
+        guard !path.isEmpty else { return }
+        if let idx = favorites.firstIndex(of: path) {
+            favorites.remove(at: idx)
+        } else {
+            favorites.append(path)
+        }
+        UserDefaults.standard.set(favorites, forKey: favKey)
+    }
+
+    func addRecent(_ path: String) {
+        guard !path.isEmpty else { return }
+        recents.removeAll { $0 == path }
+        recents.insert(path, at: 0)
+        if recents.count > recentLimit { recents.removeLast(recents.count - recentLimit) }
+        UserDefaults.standard.set(recents, forKey: recentKey)
+    }
+
+    func removeRecent(_ path: String) {
+        recents.removeAll { $0 == path }
+        UserDefaults.standard.set(recents, forKey: recentKey)
+    }
+}
+
+// MARK: - 缩略图
+
+final class ThumbnailLoader {
+    static let shared = ThumbnailLoader()
+    private let cache = NSCache<NSString, UIImage>()
+
+    func cacheKey(_ entry: RemoteEntry) -> String {
+        entry.path + "|" + entry.etag + "|" + String(entry.size)
+    }
+
+    func cached(_ key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func shouldLoad(_ name: String, size: Int64) -> Bool {
+        guard size > 0, size < 12 * 1024 * 1024 else { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        return ["jpg", "jpeg", "png", "heic", "gif", "webp", "bmp"].contains(ext)
+    }
+
+    func load(client: WebDAVClient, entry: RemoteEntry, completion: @escaping (UIImage?) -> Void) {
+        let key = cacheKey(entry)
+        if let image = cache.object(forKey: key as NSString) {
+            completion(image)
+            return
+        }
+        guard shouldLoad(entry.name, size: entry.size) else {
+            completion(nil)
+            return
+        }
+        Task {
+            let temp = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString + "-" + entry.name)
+            do {
+                try await client.download(path: entry.path, to: temp)
+                let data = try Data(contentsOf: temp)
+                try? FileManager.default.removeItem(at: temp)
+                let image = UIImage(data: data)
+                if let image {
+                    cache.setObject(image, forKey: key as NSString)
+                }
+                await MainActor.run { completion(image) }
+            } catch {
+                await MainActor.run { completion(nil) }
+            }
+        }
+    }
+}
+
+struct FileThumbnail: View {
+    let client: WebDAVClient
+    let entry: RemoteEntry
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: fallbackIcon)
+                    .font(.system(size: 20))
+                    .foregroundColor(.secondary)
+            }
+        }
+        .frame(width: 34, height: 34)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .task(id: entry.path) {
+            let key = ThumbnailLoader.shared.cacheKey(entry)
+            if let cached = ThumbnailLoader.shared.cached(key) {
+                image = cached
+                return
+            }
+            ThumbnailLoader.shared.load(client: client, entry: entry) { loaded in
+                if let loaded { image = loaded }
+            }
+        }
+    }
+
+    private var fallbackIcon: String {
+        let ext = (entry.name as NSString).pathExtension.lowercased()
+        if ["mp4", "mov", "mkv", "avi", "m4v"].contains(ext) { return "video" }
+        return "photo"
+    }
+}
+
 // MARK: - 文件浏览
 
 struct BrowserView: View {
     @EnvironmentObject private var store: ServerStore
     @EnvironmentObject private var transfers: TransferManager
+    @EnvironmentObject private var bookmarks: BookmarksStore
 
     let goSettings: () -> Void
 
@@ -316,8 +461,26 @@ struct BrowserView: View {
         VStack(spacing: 0) {
             breadcrumb
             List {
-                ForEach(entries) { entry in
-                    row(for: entry)
+                if path.isEmpty && (!bookmarks.favorites.isEmpty || !bookmarks.recents.isEmpty) {
+                    if !bookmarks.favorites.isEmpty {
+                        Section("收藏") {
+                            ForEach(bookmarks.favorites, id: \.self) { fav in
+                                shortcutRow(fav, systemImage: "star.fill", tint: .yellow)
+                            }
+                        }
+                    }
+                    if !bookmarks.recents.isEmpty {
+                        Section("最近访问") {
+                            ForEach(bookmarks.recents, id: \.self) { recent in
+                                shortcutRow(recent, systemImage: "clock", tint: .secondary)
+                            }
+                        }
+                    }
+                }
+                Section {
+                    ForEach(entries) { entry in
+                        row(for: entry)
+                    }
                 }
             }
             .listStyle(.insetGrouped)
@@ -350,9 +513,9 @@ struct BrowserView: View {
                     Image(systemName: "chevron.right")
                         .font(.caption2)
                         .foregroundColor(.secondary)
-                    Button(components[index]) {
-                        navigate(to: components[0...index].joined(separator: "/"))
-                    }
+                        Button(components[index]) {
+                            navigate(to: components[0...index].joined(separator: "/"))
+                        }
                 }
             }
             .font(.caption)
@@ -439,10 +602,15 @@ struct BrowserView: View {
             }
         } label: {
             HStack(spacing: 12) {
-                Image(systemName: entry.isDirectory ? "folder.fill" : iconName(for: entry.name))
-                    .font(.system(size: 22))
-                    .foregroundColor(entry.isDirectory ? .blue : .secondary)
-                    .frame(width: 30)
+                if !entry.isDirectory, let client = makeClient(),
+                   ThumbnailLoader.shared.shouldLoad(entry.name, size: entry.size) {
+                    FileThumbnail(client: client, entry: entry)
+                } else {
+                    Image(systemName: entry.isDirectory ? "folder.fill" : iconName(for: entry.name))
+                        .font(.system(size: 22))
+                        .foregroundColor(entry.isDirectory ? .blue : .secondary)
+                        .frame(width: 30)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(entry.name)
                         .foregroundColor(.primary)
@@ -481,6 +649,15 @@ struct BrowserView: View {
                 Label("重命名", systemImage: "pencil")
             }
             .tint(.orange)
+            if entry.isDirectory {
+                Button {
+                    bookmarks.toggleFavorite(entry.path)
+                } label: {
+                    Label(bookmarks.isFavorite(entry.path) ? "取消收藏" : "收藏",
+                          systemImage: bookmarks.isFavorite(entry.path) ? "star.slash" : "star")
+                }
+                .tint(.yellow)
+            }
         }
         .swipeActions(edge: .leading) {
             if !entry.isDirectory {
@@ -519,7 +696,22 @@ struct BrowserView: View {
 
     private func navigate(to newPath: String) {
         path = newPath
+        if !newPath.isEmpty { bookmarks.addRecent(newPath) }
         Task { await load() }
+    }
+
+    private func shortcutRow(_ storedPath: String, systemImage: String, tint: Color) -> some View {
+        Button {
+            navigate(to: storedPath)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage).foregroundColor(tint)
+                Text((storedPath as NSString).lastPathComponent).foregroundColor(.primary)
+                Spacer()
+                Text(storedPath).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
     }
 
     private func createFolder(named name: String) async {
@@ -697,15 +889,24 @@ struct TransferTask: Identifiable {
 final class TransferManager: ObservableObject {
     @Published var tasks: [TransferTask] = []
 
+    private enum Payload {
+        case upload(fileURL: URL, remotePath: String, server: Server)
+        case download(entry: RemoteEntry, server: Server)
+    }
+
+    private var pendingJobs: [(UUID, Payload)] = []
+    private var runningCount = 0
+    private let maxConcurrent = 2
+    private let maxRetry = 3
+
     func enqueueUpload(fileURL: URL, remotePath: String, server: Server) {
         let task = TransferTask(name: fileURL.lastPathComponent,
                                 direction: .upload,
                                 remotePath: remotePath,
                                 serverName: server.name)
         tasks.insert(task, at: 0)
-        Task {
-            await performUpload(id: task.id, fileURL: fileURL, remotePath: remotePath, server: server)
-        }
+        pendingJobs.append((task.id, .upload(fileURL: fileURL, remotePath: remotePath, server: server)))
+        pump()
     }
 
     func enqueueDownload(entry: RemoteEntry, server: Server) {
@@ -714,76 +915,111 @@ final class TransferManager: ObservableObject {
                                 remotePath: entry.path,
                                 serverName: server.name)
         tasks.insert(task, at: 0)
-        Task {
-            await performDownload(id: task.id, entry: entry, server: server)
-        }
+        pendingJobs.append((task.id, .download(entry: entry, server: server)))
+        pump()
     }
 
     func clearFinished() {
         tasks.removeAll { $0.status == .done || $0.status == .failed }
     }
 
-    private func performUpload(id: UUID, fileURL: URL, remotePath: String, server: Server) async {
-        update(id) { $0.status = .running }
-        var temporaryURL: URL?
-        do {
-            let local = try copyToTemporary(fileURL)
-            temporaryURL = local
-            guard let client = WebDAVClient(baseURLString: server.baseURL,
-                                            username: server.username,
-                                            password: server.password) else {
-                throw WebDAVError.invalidURL
-            }
-            try await client.upload(fileURL: local, to: remotePath) { [weak self] value in
-                Task { @MainActor in
-                    self?.update(id) { $0.progress = value }
+    private func pump() {
+        while runningCount < maxConcurrent && !pendingJobs.isEmpty {
+            let (id, payload) = pendingJobs.removeFirst()
+            runningCount += 1
+            Task {
+                let bg = UIApplication.shared.beginBackgroundTask(withName: "Transfer")
+                switch payload {
+                case .upload(let fileURL, let remotePath, let server):
+                    await self.runUpload(id: id, fileURL: fileURL, remotePath: remotePath, server: server)
+                case .download(let entry, let server):
+                    await self.runDownload(id: id, entry: entry, server: server)
                 }
-            }
-            if let temporaryURL {
-                try? FileManager.default.removeItem(at: temporaryURL)
-            }
-            update(id) {
-                $0.status = .done
-                $0.progress = 1
-            }
-        } catch {
-            if let temporaryURL {
-                try? FileManager.default.removeItem(at: temporaryURL)
-            }
-            update(id) {
-                $0.status = .failed
-                $0.message = error.localizedDescription
+                if bg != .invalid {
+                    UIApplication.shared.endBackgroundTask(bg)
+                }
+                self.runningCount -= 1
+                self.pump()
             }
         }
     }
 
-    private func performDownload(id: UUID, entry: RemoteEntry, server: Server) async {
+    private func runUpload(id: UUID, fileURL: URL, remotePath: String, server: Server) async {
         update(id) { $0.status = .running }
-        do {
-            guard let client = WebDAVClient(baseURLString: server.baseURL,
-                                            username: server.username,
-                                            password: server.password) else {
-                throw WebDAVError.invalidURL
-            }
-            let documents = try FileManager.default.url(for: .documentDirectory,
-                                                        in: .userDomainMask,
-                                                        appropriateFor: nil,
-                                                        create: true)
-            let folder = documents.appendingPathComponent("下载", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let destination = uniqueDestination(in: folder, name: entry.name)
-            try await client.download(path: entry.path, to: destination)
-            update(id) {
-                $0.status = .done
-                $0.progress = 1
-                $0.savedURL = destination
-            }
-        } catch {
-            update(id) {
-                $0.status = .failed
-                $0.message = error.localizedDescription
+        var temporaryURL: URL?
+        for attempt in 1...maxRetry {
+            do {
+                let local = temporaryURL ?? (try copyToTemporary(fileURL))
+                temporaryURL = local
+                guard let client = makeClient(server) else { throw WebDAVError.invalidURL }
+                try await client.upload(fileURL: local, to: remotePath) { [weak self] value in
+                    Task { @MainActor in
+                        self?.update(id) { $0.progress = value }
+                    }
+                }
+                if let temporaryURL { try? FileManager.default.removeItem(at: temporaryURL) }
+                update(id) {
+                    $0.status = .done
+                    $0.progress = 1
+                }
+                return
+            } catch {
+                if attempt < maxRetry {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 600_000_000)
+                    continue
+                }
+                if let temporaryURL { try? FileManager.default.removeItem(at: temporaryURL) }
+                update(id) {
+                    $0.status = .failed
+                    $0.message = "重试 \(maxRetry) 次仍失败：" + error.localizedDescription
+                }
+                return
             }
         }
+    }
+
+    private func runDownload(id: UUID, entry: RemoteEntry, server: Server) async {
+        update(id) { $0.status = .running }
+        var destination: URL?
+        for attempt in 1...maxRetry {
+            do {
+                guard let client = makeClient(server) else { throw WebDAVError.invalidURL }
+                let target: URL
+                if let destination {
+                    target = destination
+                } else {
+                    target = try downloadDestination(name: entry.name)
+                    destination = target
+                }
+                try await client.download(path: entry.path, to: target) { [weak self] value in
+                    Task { @MainActor in
+                        self?.update(id) { $0.progress = value }
+                    }
+                }
+                update(id) {
+                    $0.status = .done
+                    $0.progress = 1
+                    $0.savedURL = target
+                }
+                return
+            } catch {
+                if attempt < maxRetry {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 600_000_000)
+                    continue
+                }
+                update(id) {
+                    $0.status = .failed
+                    $0.message = "重试 \(maxRetry) 次仍失败：" + error.localizedDescription
+                }
+                return
+            }
+        }
+    }
+
+    private func makeClient(_ server: Server) -> WebDAVClient? {
+        WebDAVClient(baseURLString: server.baseURL,
+                     username: server.username,
+                     password: server.password)
     }
 
     private func update(_ id: UUID, _ change: (inout TransferTask) -> Void) {
@@ -803,6 +1039,16 @@ final class TransferManager: ObservableObject {
         let destination = folder.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
         try FileManager.default.copyItem(at: url, to: destination)
         return destination
+    }
+
+    private func downloadDestination(name: String) throws -> URL {
+        let documents = try FileManager.default.url(for: .documentDirectory,
+                                                    in: .userDomainMask,
+                                                    appropriateFor: nil,
+                                                    create: true)
+        let folder = documents.appendingPathComponent("下载", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return uniqueDestination(in: folder, name: name)
     }
 
     private func uniqueDestination(in folder: URL, name: String) -> URL {
@@ -907,6 +1153,15 @@ struct TransferRow: View {
 
 // MARK: - 相册备份
 
+final class PhotoChangeObserver: NSObject, PHPhotoLibraryChangeObserver {
+    var onChange: (() -> Void)?
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onChange?()
+        }
+    }
+}
+
 @MainActor
 final class PhotoBackupManager: ObservableObject {
     @Published var isRunning = false
@@ -915,9 +1170,14 @@ final class PhotoBackupManager: ObservableObject {
     @Published var failed = 0
     @Published var currentName = ""
     @Published var lastError: String?
+    @Published var autoEnabled = false
 
     private var worker: Task<Void, Never>?
     private let uploadedKey = "iphoneDrive.uploadedAssets.v1"
+    private let observer = PhotoChangeObserver()
+    private var autoRegistered = false
+    private var autoServer: Server?
+    private var autoFolder = "iPhoneDrive"
 
     func start(server: Server, folder: String) {
         guard !isRunning else { return }
@@ -937,6 +1197,30 @@ final class PhotoBackupManager: ObservableObject {
         worker?.cancel()
         worker = nil
         isRunning = false
+    }
+
+    /// 开关自动备份（应用在前台时监听相册变化，新增照片自动上传）。
+    func updateAuto(enabled: Bool, server: Server?, folder: String) {
+        autoEnabled = enabled
+        if let server { autoServer = server }
+        autoFolder = folder
+        if enabled {
+            if !autoRegistered {
+                observer.onChange = { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.autoEnabled, !self.isRunning, let server = self.autoServer else { return }
+                        self.start(server: server, folder: self.autoFolder)
+                    }
+                }
+                PHPhotoLibrary.shared().register(observer)
+                autoRegistered = true
+            }
+        } else {
+            if autoRegistered {
+                PHPhotoLibrary.shared().unregisterChangeObserver(observer)
+                autoRegistered = false
+            }
+        }
     }
 
     private func run(server: Server, folder: String) async {
@@ -1030,6 +1314,7 @@ struct PhotoBackupView: View {
     @EnvironmentObject private var store: ServerStore
     @EnvironmentObject private var backup: PhotoBackupManager
     @AppStorage("photoBackupFolder") private var folder = "iPhoneDrive"
+    @AppStorage("photoAutoBackup") private var autoBackup = false
 
     var body: some View {
         NavigationStack {
@@ -1044,6 +1329,14 @@ struct PhotoBackupView: View {
                     TextField("远程文件夹", text: $folder)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                }
+                Section {
+                    Toggle("自动备份新照片", isOn: $autoBackup)
+                        .onChange(of: autoBackup) { newValue in
+                            backup.updateAuto(enabled: newValue, server: store.current, folder: folder)
+                        }
+                } footer: {
+                    Text("开启后，当 App 在前台且相册有新照片时自动上传（受系统限制，App 完全关闭时不会自动传）。")
                 }
                 Section("进度") {
                     if backup.isRunning || backup.total > 0 {
@@ -1078,7 +1371,7 @@ struct PhotoBackupView: View {
                             backup.start(server: server, folder: folder)
                         }
                     } label: {
-                        Text(backup.isRunning ? "停止备份" : "开始备份相册")
+                        Text(backup.isRunning ? "停止备份" : "立即备份相册")
                             .frame(maxWidth: .infinity)
                             .foregroundColor(backup.isRunning ? .red : .blue)
                     }
@@ -1088,6 +1381,11 @@ struct PhotoBackupView: View {
                 }
             }
             .navigationTitle("相册备份")
+            .onAppear {
+                if autoBackup {
+                    backup.updateAuto(enabled: true, server: store.current, folder: folder)
+                }
+            }
         }
     }
 }
