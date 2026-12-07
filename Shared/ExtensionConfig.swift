@@ -1,18 +1,25 @@
 import Foundation
 
 /// File Provider 扩展的服务器配置。
-/// 除了 App Group 共享存储之外，还会编码进 domain identifier，
-/// 这样即使签名工具没有给 App Groups 授权，扩展也能拿到配置。
+/// 同时编码进 domain identifier，即使签名工具没给 App Groups 授权，扩展也能拿到配置。
 struct ExtensionConfig: Codable {
     var name: String
-    var baseURL: String
+    var lanURL: String
+    var publicURL: String
     var username: String
     var password: String
 
-    private static let prefix = "ipd1|"
+    /// 扩展优先用公网（出门也能用）；没配公网则用 LAN。
+    var primaryURLString: String {
+        publicURL.isEmpty ? lanURL : publicURL
+    }
 
-    static func makeDomainIdentifier(name: String, baseURL: String, username: String, password: String) -> String {
-        let config = ExtensionConfig(name: name, baseURL: baseURL, username: username, password: password)
+    private static let prefix = "ipd2|"
+
+    static func makeDomainIdentifier(name: String, lanURL: String, publicURL: String,
+                                     username: String, password: String) -> String {
+        let config = ExtensionConfig(name: name, lanURL: lanURL, publicURL: publicURL,
+                                     username: username, password: password)
         guard let data = try? JSONEncoder().encode(config) else { return prefix }
         var encoded = data.base64EncodedString()
         encoded = encoded.replacingOccurrences(of: "+", with: "-")
