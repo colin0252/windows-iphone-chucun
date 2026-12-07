@@ -16,7 +16,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             ?? ExtensionConfig.decode(domainIdentifier: identifier)
         self.config = loaded
         if let loaded {
-            self.client = WebDAVClient(baseURLString: loaded.baseURL,
+            self.client = WebDAVClient(baseURLString: loaded.primaryURLString,
                                        username: loaded.username,
                                        password: loaded.password)
         } else {
