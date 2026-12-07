@@ -396,7 +396,10 @@ struct BrowserView: View {
                                 Label("新建文件夹", systemImage: "folder.badge.plus")
                             }
                             Button {
-                                showImporter = true
+                                // 从 Menu 直接弹 fileImporter 在 iOS 上常被菜单关闭动作吞掉，延迟一拍再弹
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                    showImporter = true
+                                }
                             } label: {
                                 Label("上传文件", systemImage: "square.and.arrow.up")
                             }
@@ -756,13 +759,39 @@ struct BrowserView: View {
     private func handleImport(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            guard let server = store.current else { return }
-            for url in urls {
-                let name = url.lastPathComponent
-                let target = path.isEmpty ? name : path + "/" + name
-                transfers.enqueueUpload(fileURL: url, remotePath: target, server: server)
+            guard let server = store.current else {
+                show(message: "请先在设置里添加服务器")
+                return
             }
-            show(message: "已加入上传队列")
+            if urls.isEmpty { return }
+            var queued = 0
+            var failed = 0
+            for url in urls {
+                // 选中后立刻在安全作用域内拷到沙盒，避免异步任务里作用域失效导致“无反应”
+                let accessing = url.startAccessingSecurityScopedResource()
+                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let folder = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("Incoming", isDirectory: true)
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    let local = folder.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
+                    if FileManager.default.fileExists(atPath: local.path) {
+                        try FileManager.default.removeItem(at: local)
+                    }
+                    try FileManager.default.copyItem(at: url, to: local)
+                    let name = url.lastPathComponent
+                    let target = path.isEmpty ? name : path + "/" + name
+                    transfers.enqueueUpload(fileURL: local, remotePath: target, server: server)
+                    queued += 1
+                } catch {
+                    failed += 1
+                }
+            }
+            if queued > 0 {
+                show(message: "已加入上传队列 \(queued) 个" + (failed > 0 ? "，失败 \(failed) 个" : ""))
+            } else {
+                show(message: "上传失败：无法读取所选文件（可在「文件」App 里先把文件下载到本机再试）")
+            }
         case .failure(let error):
             show(message: error.localizedDescription)
         }
