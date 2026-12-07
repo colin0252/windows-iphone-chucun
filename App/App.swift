@@ -513,9 +513,9 @@ struct BrowserView: View {
                     Image(systemName: "chevron.right")
                         .font(.caption2)
                         .foregroundColor(.secondary)
-                        Button(components[index]) {
-                            navigate(to: components[0...index].joined(separator: "/"))
-                        }
+                    Button(components[index]) {
+                        navigate(to: components[0...index].joined(separator: "/"))
+                    }
                 }
             }
             .font(.caption)
@@ -949,7 +949,7 @@ final class TransferManager: ObservableObject {
         var temporaryURL: URL?
         for attempt in 1...maxRetry {
             do {
-                let local = temporaryURL ?? (try copyToTemporary(fileURL))
+                let local = try temporaryURL ?? copyToTemporary(fileURL)
                 temporaryURL = local
                 guard let client = makeClient(server) else { throw WebDAVError.invalidURL }
                 try await client.upload(fileURL: local, to: remotePath) { [weak self] value in
