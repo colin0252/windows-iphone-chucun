@@ -104,7 +104,7 @@ final class BackgroundUploader: NSObject, ObservableObject {
 
     // MARK: 状态
 
-    private func updateItem(_ id: String, _ change: (inout Item) -> Void) {
+    private func updateItem(_ id: String, _ change: @escaping (inout Item) -> Void) {
         DispatchQueue.main.async {
             guard let index = self.items.firstIndex(where: { $0.id == id }) else { return }
             change(&self.items[index])
