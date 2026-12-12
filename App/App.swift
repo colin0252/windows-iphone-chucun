@@ -262,15 +262,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         // 液态玻璃：底部标签栏用半透明模糊背景
-        let tabAppearance = UITabBarAppearance()
-        tabAppearance.configureWithDefaultBackground()
-        tabAppearance.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
-        UITabBar.appearance().standardAppearance = tabAppearance
-        UITabBar.appearance().scrollEdgeAppearance = tabAppearance
-        // 导航栏透明，透出玻璃背景
+        // 整体白色主题：导航栏用浅色模糊背景
         let navAppearance = UINavigationBarAppearance()
         navAppearance.configureWithDefaultBackground()
-        navAppearance.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+        navAppearance.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterialLight)
         UINavigationBar.appearance().standardAppearance = navAppearance
         UINavigationBar.appearance().scrollEdgeAppearance = navAppearance
 
@@ -299,6 +294,7 @@ struct iPhoneDriveApp: App {
                 .environmentObject(uploader)
                 .environmentObject(network)
                 .tint(Color(red: 0.18, green: 0.36, blue: 0.92))
+                .preferredColorScheme(.light)
         }
     }
 }
@@ -306,21 +302,99 @@ struct iPhoneDriveApp: App {
 struct RootView: View {
     @State private var selectedTab = 0
 
+    private let tabs: [GlassTabBar.Tab] = [
+        .init(title: "文件", icon: "folder.fill"),
+        .init(title: "传输", icon: "arrow.up.arrow.down"),
+        .init(title: "备份", icon: "photo.on.rectangle"),
+        .init(title: "设置", icon: "gearshape.fill")
+    ]
+
     var body: some View {
         TabView(selection: $selectedTab) {
-            BrowserView(goSettings: { selectedTab = 3 })
-                .tabItem { Label("文件", systemImage: "folder") }
-                .tag(0)
-            TransfersView()
-                .tabItem { Label("传输", systemImage: "arrow.up.arrow.down") }
-                .tag(1)
-            PhotoBackupView()
-                .tabItem { Label("备份", systemImage: "photo.on.rectangle") }
-                .tag(2)
-            SettingsView()
-                .tabItem { Label("设置", systemImage: "gearshape") }
-                .tag(3)
+            BrowserView(goSettings: { selectedTab = 3 }).tag(0)
+            TransfersView().tag(1)
+            PhotoBackupView().tag(2)
+            SettingsView().tag(3)
         }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .background(Color(uiColor: .systemBackground))
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            GlassTabBar(tabs: tabs, selection: $selectedTab)
+        }
+    }
+}
+
+// MARK: - 液态玻璃底部标签栏
+
+struct GlassTabBar: View {
+    struct Tab {
+        let title: String
+        let icon: String
+    }
+
+    let tabs: [Tab]
+    @Binding var selection: Int
+    @Namespace private var ns
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(tabs.indices, id: \.self) { i in
+                Button {
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) { selection = i }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: tabs[i].icon)
+                            .font(.system(size: 19, weight: .semibold))
+                            .symbolRenderingMode(.hierarchical)
+                        Text(tabs[i].title)
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(selection == i ? Color.primary : Color.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background {
+                        if selection == i {
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.78))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.9), lineWidth: 1))
+                                .shadow(color: Color.black.opacity(0.10), radius: 6, y: 2)
+                                .matchedGeometryEffect(id: "selectedPill", in: ns)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(6)
+        .background {
+            // 液态玻璃：模糊 + 半透明白 + 顶部高光 + 厚度内阴影 + 柔和外阴影
+            Capsule(style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    Capsule(style: .continuous).fill(
+                        LinearGradient(colors: [Color.white.opacity(0.55), Color.white.opacity(0.16)],
+                                       startPoint: .top, endPoint: .bottom)
+                    )
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(colors: [Color.white.opacity(0.95), Color.white.opacity(0.30)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing),
+                            lineWidth: 1.2
+                        )
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(Color(red: 0.6, green: 0.75, blue: 1.0).opacity(0.22), lineWidth: 6)
+                        .blur(radius: 6)
+                )
+                .shadow(color: Color.black.opacity(0.18), radius: 22, x: 0, y: 10)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
     }
 }
 
@@ -435,15 +509,10 @@ struct BrowserView: View {
                     }
                 }
                 Section {
-                    ForEach(entries) { entry in
-                        row(for: entry)
-                            .listRowBackground(Rectangle().fill(.ultraThinMaterial))
-                    }
+                    ForEach(entries) { entry in row(for: entry) }
                 }
             }
             .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(LiquidGlassBackground())
             .refreshable { await load() }
             .overlay {
                 if isLoading && entries.isEmpty {
@@ -842,8 +911,6 @@ struct TransfersView: View {
                         }
                     }
                     .listStyle(.insetGrouped)
-                    .scrollContentBackground(.hidden)
-                    .background(LiquidGlassBackground())
                 }
             }
             .navigationTitle("传输")
@@ -1163,8 +1230,6 @@ struct PhotoBackupView: View {
                     .disabled(store.current == nil)
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(LiquidGlassBackground())
             .navigationTitle("备份")
         }
     }
@@ -1248,8 +1313,6 @@ struct SettingsView: View {
                     Text("iPhoneDrive · 双端点 WebDAV + 后台传输 + 相册备份").font(.caption).foregroundColor(.secondary)
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(LiquidGlassBackground())
             .navigationTitle("设置")
             .sheet(isPresented: $showEditor) {
                 ServerEditorView(profile: editingProfile) { saved in
