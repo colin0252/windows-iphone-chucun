@@ -415,6 +415,7 @@ struct BrowserView: View {
     @State private var textInputMode: TextInputMode?
     @State private var deleteTarget: RemoteEntry?
     @State private var showDeleteConfirm = false
+    @State private var showForceDelete = false
     @State private var message = ""
     @State private var showMessage = false
     @State private var hasLoaded = false
@@ -483,6 +484,10 @@ struct BrowserView: View {
             }
             .confirmationDialog("确定删除「\(deleteTarget?.name ?? "")」？", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
                 Button("删除", role: .destructive) { if let t = deleteTarget { Task { await deleteEntry(t) } } }
+                Button("取消", role: .cancel) {}
+            }
+            .confirmationDialog("强制删除「\(deleteTarget?.name ?? "")」（含子项，不可恢复）？", isPresented: $showForceDelete, titleVisibility: .visible) {
+                Button("强制删除", role: .destructive) { if let t = deleteTarget { Task { await deleteEntry(t, recursive: true) } } }
                 Button("取消", role: .cancel) {}
             }
             .alert("提示", isPresented: $showMessage) { Button("好") {} } message: { Text(message) }
@@ -630,6 +635,26 @@ struct BrowserView: View {
                 Button { download(entry) } label: { Label("下载", systemImage: "arrow.down.circle") }.tint(.green)
             }
         }
+        // 长按菜单：页面可左右滑动时 swipeActions 会被翻页手势抢，用长按菜单保底
+        .contextMenu {
+            Button(role: .destructive) {
+                deleteTarget = entry
+                showDeleteConfirm = true
+            } label: { Label("删除", systemImage: "trash") }
+            Button {
+                deleteTarget = entry
+                showForceDelete = true
+            } label: { Label("强制删除", systemImage: "trash.slash") }
+            Button { textInputMode = .rename(entry) } label: { Label("重命名", systemImage: "pencil") }
+            if entry.isDirectory {
+                Button {
+                    bookmarks.toggleFavorite(entry.path)
+                } label: {
+                    Label(bookmarks.isFavorite(entry.path) ? "取消收藏" : "收藏",
+                          systemImage: bookmarks.isFavorite(entry.path) ? "star.slash" : "star")
+                }
+            }
+        }
     }
 
     // MARK: 操作
@@ -692,10 +717,18 @@ struct BrowserView: View {
         catch { show(message: error.localizedDescription) }
     }
 
-    private func deleteEntry(_ entry: RemoteEntry) async {
-        guard let profile = currentProfile(), let resolved = await makeResolvedClient(for: profile) else { return }
-        do { try await resolved.client.delete(path: entry.path); await load() }
-        catch { show(message: error.localizedDescription) }
+    private func deleteEntry(_ entry: RemoteEntry, recursive: Bool = false) async {
+        guard let profile = currentProfile(), let resolved = await makeResolvedClient(for: profile) else {
+            show(message: "无法连接服务器，删除失败")
+            return
+        }
+        do {
+            try await resolved.client.delete(path: entry.path, recursive: recursive)
+            await load()
+            show(message: "已删除「\(entry.name)」")
+        } catch {
+            show(message: "删除失败「\(entry.name)」：" + error.localizedDescription)
+        }
     }
 
     private func download(_ entry: RemoteEntry) {

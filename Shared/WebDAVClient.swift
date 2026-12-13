@@ -214,10 +214,15 @@ struct WebDAVClient {
         try Self.check(response)
     }
 
-    func delete(path: String) async throws {
-        let request = makeRequest("DELETE", path: path)
+    func delete(path: String, recursive: Bool = false) async throws {
+        var request = makeRequest("DELETE", path: path)
+        // 删除非空文件夹时需要 Depth: infinity；删除单个文件无害
+        request.setValue(recursive ? "infinity" : "0", forHTTPHeaderField: "Depth")
         let (_, response) = try await URLSession.shared.data(for: request)
-        try Self.check(response)
+        guard let http = response as? HTTPURLResponse else { throw WebDAVError.badResponse }
+        // 207 是部分成功（某些服务器删目录时返回），也当作已完成
+        if (200..<300).contains(http.statusCode) || http.statusCode == 207 { return }
+        throw WebDAVError.http(http.statusCode)
     }
 
     func testConnection() async throws -> Int {
