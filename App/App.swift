@@ -2,6 +2,7 @@ import SwiftUI
 import Combine
 import UIKit
 import Photos
+import PhotosUI
 import FileProvider
 import UniformTypeIdentifiers
 import BackgroundTasks
@@ -412,6 +413,7 @@ struct BrowserView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var showDocPicker = false
+    @State private var showPhotoPicker = false
     @State private var textInputMode: TextInputMode?
     @State private var deleteTarget: RemoteEntry?
     @State private var showDeleteConfirm = false
@@ -458,7 +460,12 @@ struct BrowserView: View {
                             Button {
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showDocPicker = true }
                             } label: {
-                                Label("上传文件", systemImage: "square.and.arrow.up")
+                                Label("上传文件（文件 App）", systemImage: "folder")
+                            }
+                            Button {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPhotoPicker = true }
+                            } label: {
+                                Label("上传照片/视频", systemImage: "photo.on.rectangle")
                             }
                         } label: { Image(systemName: "plus.circle") }
                     }
@@ -467,6 +474,12 @@ struct BrowserView: View {
             .sheet(isPresented: $showDocPicker) {
                 DocumentPickerView { urls in
                     showDocPicker = false
+                    handlePicked(urls)
+                }
+            }
+            .sheet(isPresented: $showPhotoPicker) {
+                PhotoPickerView { urls in
+                    showPhotoPicker = false
                     handlePicked(urls)
                 }
             }
@@ -847,6 +860,60 @@ struct DocumentPickerView: UIViewControllerRepresentable {
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {}
+    }
+}
+
+// MARK: - 相册选择器（从「照片」里选图片/视频上传）
+
+struct PhotoPickerView: UIViewControllerRepresentable {
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration(photoLibrary: .shared())
+        config.filter = .any(of: [.images, .videos])
+        config.selectionLimit = 0
+        config.preferredAssetRepresentationMode = .current
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            picker.dismiss(animated: true)
+            guard !results.isEmpty else { onPick([]); return }
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var urls: [URL] = []
+            let baseFolder = FileManager.default.temporaryDirectory
+                .appendingPathComponent("PhotoPicker-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: baseFolder, withIntermediateDirectories: true)
+            for (index, result) in results.enumerated() {
+                let provider = result.itemProvider
+                let typeId = provider.registeredTypeIdentifiers.first ?? UTType.image.identifier
+                group.enter()
+                provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, _ in
+                    defer { group.leave() }
+                    guard let url = url else { return }
+                    var name = url.lastPathComponent
+                    if name.isEmpty { name = "photo-\(index).\(url.pathExtension.isEmpty ? "jpg" : url.pathExtension)" }
+                    let dst = baseFolder.appendingPathComponent(name)
+                    do {
+                        if FileManager.default.fileExists(atPath: dst.path) { try FileManager.default.removeItem(at: dst) }
+                        try FileManager.default.copyItem(at: url, to: dst)
+                        lock.lock(); urls.append(dst); lock.unlock()
+                    } catch {}
+                }
+            }
+            group.notify(queue: .main) { self.onPick(urls) }
+        }
     }
 }
 
