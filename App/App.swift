@@ -710,11 +710,37 @@ struct BrowserView: View {
     }
 
     private func rename(_ entry: RemoteEntry, to name: String) async {
-        guard let profile = currentProfile(), let resolved = await makeResolvedClient(for: profile) else { return }
+        guard let profile = currentProfile(), let resolved = await makeResolvedClient(for: profile) else {
+            show(message: "无法连接服务器，重命名失败")
+            return
+        }
         let parent = (entry.path as NSString).deletingLastPathComponent
         let target = parent.isEmpty ? name : parent + "/" + name
-        do { try await resolved.client.move(from: entry.path, to: target); await load() }
-        catch { show(message: error.localizedDescription) }
+        let client = resolved.client
+
+        // 先尝试服务器端 MOVE（最快）；失败则文件走“下载→改新名上传→删旧”兜底。
+        do {
+            try await client.move(from: entry.path, to: target)
+            await load()
+            show(message: "已重命名为「\(name)」")
+            return
+        } catch {
+            if entry.isDirectory {
+                show(message: "重命名失败：\(error.localizedDescription)")
+                return
+            }
+        }
+        do {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "-" + entry.name)
+            try await client.download(path: entry.path, to: tmp)
+            try await client.upload(fileURL: tmp, to: target)
+            try? FileManager.default.removeItem(at: tmp)
+            try await client.delete(path: entry.path)
+            await load()
+            show(message: "已重命名为「\(name)」（通过复制方式）")
+        } catch {
+            show(message: "重命名失败：\(error.localizedDescription)")
+        }
     }
 
     private func deleteEntry(_ entry: RemoteEntry, recursive: Bool = false) async {

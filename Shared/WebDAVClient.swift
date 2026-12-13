@@ -25,10 +25,14 @@ enum WebDAVError: LocalizedError {
             return "服务器地址无效"
         case .http(let code):
             switch code {
-            case 401, 403:
-                return "账号或密码错误（HTTP \(code)）"
+            case 401:
+                return "账号或密码错误（401）"
+            case 403:
+                return "服务器拒绝操作（403，可能是只读或权限限制）"
             case 404:
                 return "路径不存在（404）"
+            case 412:
+                return "目标已存在（412）"
             case 405:
                 return "服务器不支持该操作（405）"
             case 409:
@@ -209,9 +213,12 @@ struct WebDAVClient {
     func move(from source: String, to destination: String) async throws {
         var request = makeRequest("MOVE", path: source)
         request.setValue(url(for: destination).absoluteString, forHTTPHeaderField: "Destination")
-        request.setValue("F", forHTTPHeaderField: "Overwrite")
+        // Overwrite: T 更宽松，避免部分 rclone/服务器在 F 时报异常
+        request.setValue("T", forHTTPHeaderField: "Overwrite")
         let (_, response) = try await URLSession.shared.data(for: request)
-        try Self.check(response)
+        guard let http = response as? HTTPURLResponse else { throw WebDAVError.badResponse }
+        if (200..<300).contains(http.statusCode) { return }
+        throw WebDAVError.http(http.statusCode)
     }
 
     func delete(path: String, recursive: Bool = false) async throws {
