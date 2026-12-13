@@ -411,7 +411,7 @@ struct BrowserView: View {
     @State private var entries: [RemoteEntry] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
-    @State private var showImporter = false
+    @State private var showDocPicker = false
     @State private var textInputMode: TextInputMode?
     @State private var deleteTarget: RemoteEntry?
     @State private var showDeleteConfirm = false
@@ -455,7 +455,7 @@ struct BrowserView: View {
                                 Label("新建文件夹", systemImage: "folder.badge.plus")
                             }
                             Button {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showImporter = true }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showDocPicker = true }
                             } label: {
                                 Label("上传文件", systemImage: "square.and.arrow.up")
                             }
@@ -463,8 +463,11 @@ struct BrowserView: View {
                     }
                 }
             }
-            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-                handleImport(result)
+            .sheet(isPresented: $showDocPicker) {
+                DocumentPickerView { urls in
+                    showDocPicker = false
+                    handlePicked(urls)
+                }
             }
             .sheet(item: $textInputMode) { mode in
                 switch mode {
@@ -701,43 +704,43 @@ struct BrowserView: View {
         show(message: "已加入下载，去「传输」查看进度")
     }
 
-    private func handleImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard let profile = currentProfile() else { show(message: "请先在设置里添加服务器"); return }
-            if urls.isEmpty { return }
-            Task { @MainActor in
-                guard let resolved = await makeResolvedClient(for: profile) else {
-                    show(message: "无法连接服务器，稍后再试")
-                    return
-                }
-                var queued = 0
-                var failed = 0
-                for url in urls {
-                    let accessing = url.startAccessingSecurityScopedResource()
-                    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                    do {
-                        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Incoming", isDirectory: true)
-                        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                        let local = folder.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
-                        if FileManager.default.fileExists(atPath: local.path) { try FileManager.default.removeItem(at: local) }
-                        try FileManager.default.copyItem(at: url, to: local)
-                        let name = url.lastPathComponent
-                        let target = path.isEmpty ? name : path + "/" + name
-                        uploader.enqueue(localURL: local, remotePath: target, profile: profile, baseURL: resolved.endpoint.url, name: name)
-                        queued += 1
-                    } catch {
-                        failed += 1
-                    }
-                }
-                if queued > 0 {
-                    show(message: "已加入上传队列 \(queued) 个" + (failed > 0 ? "，失败 \(failed) 个" : "") + "（后台传输）")
-                } else {
-                    show(message: "上传失败：无法读取所选文件")
-                }
+    private func handlePicked(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        guard let profile = currentProfile() else { show(message: "请先在设置里添加服务器"); return }
+        // DocumentPicker 用 asCopy=true，拿到的就是 App 沙盒内可直接读的临时文件，无需安全作用域。
+        // 先同步拷到我们自己的 Incoming 目录（后台上传需要稳定路径），再入队。
+        var localFiles: [(url: URL, name: String)] = []
+        var failed = 0
+        for url in urls {
+            do {
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Incoming", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let local = folder.appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
+                if FileManager.default.fileExists(atPath: local.path) { try FileManager.default.removeItem(at: local) }
+                try FileManager.default.copyItem(at: url, to: local)
+                localFiles.append((local, url.lastPathComponent))
+            } catch {
+                failed += 1
             }
-        case .failure(let error):
-            show(message: error.localizedDescription)
+        }
+        if localFiles.isEmpty {
+            show(message: "上传失败：无法读取所选文件\(failed > 0 ? "（\(failed) 个读取失败）" : "")")
+            return
+        }
+        show(message: "已选择 \(localFiles.count) 个文件，正在连接服务器上传…")
+        Task { @MainActor in
+            guard let resolved = await makeResolvedClient(for: profile) else {
+                show(message: "无法连接服务器（LAN/公网都不通），文件已保留，稍后重试")
+                return
+            }
+            var queued = 0
+            for item in localFiles {
+                let target = path.isEmpty ? item.name : path + "/" + item.name
+                uploader.enqueue(localURL: item.url, remotePath: target, profile: profile,
+                                 baseURL: resolved.endpoint.url, name: item.name)
+                queued += 1
+            }
+            show(message: "已开始上传 \(queued) 个到「传输」页查看进度（后台传输，锁屏也继续）")
         }
     }
 
@@ -756,6 +759,35 @@ struct BrowserView: View {
         case "txt", "md", "json", "xml", "swift", "py", "js", "html", "css": return "doc.text"
         default: return "doc"
         }
+    }
+}
+
+// MARK: - 系统文件选择器（比 SwiftUI fileImporter 稳定，asCopy=true 直接拿到本地可读副本）
+
+struct DocumentPickerView: UIViewControllerRepresentable {
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {}
     }
 }
 
