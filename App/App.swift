@@ -967,13 +967,14 @@ struct DownloadTask: Identifiable {
     var message: String?
     var savedURL: URL?
     var profile: ServerProfile?
+    var destination: URL?     // 固定下来，重试才能继续用同一个 .part 断点续传
 
     init(id: UUID = UUID(), name: String, remotePath: String,
          progress: Double = 0, status: Status = .waiting, message: String? = nil,
-         savedURL: URL? = nil, profile: ServerProfile? = nil) {
+         savedURL: URL? = nil, profile: ServerProfile? = nil, destination: URL? = nil) {
         self.id = id; self.name = name; self.remotePath = remotePath
         self.progress = progress; self.status = status; self.message = message
-        self.savedURL = savedURL; self.profile = profile
+        self.savedURL = savedURL; self.profile = profile; self.destination = destination
     }
 }
 
@@ -983,6 +984,10 @@ final class DownloadManager: ObservableObject {
     @Published var tasks: [DownloadTask] = []
 
     func enqueue(entry: RemoteEntry, profile: ServerProfile) async {
+        // 同一个文件已经在下载/等待中，就不要重复排队（否则会出现多条同名任务）
+        if tasks.contains(where: { $0.remotePath == entry.path && ($0.status == .waiting || $0.status == .running) }) {
+            return
+        }
         let task = DownloadTask(name: entry.name, remotePath: entry.path, profile: profile)
         tasks.insert(task, at: 0)
         await perform(id: task.id, entry: entry, profile: profile)
@@ -996,13 +1001,23 @@ final class DownloadManager: ObservableObject {
               task.status == .failed, let profile = task.profile else { return }
         let entry = RemoteEntry(path: task.remotePath, name: task.name,
                                 isDirectory: false, size: 0, modified: nil, etag: "")
-        update(taskID) { $0.status = .waiting; $0.message = nil; $0.progress = 0 }
-        Task { await perform(id: taskID, entry: entry, profile: profile) }
+        update(taskID) { $0.status = .waiting; $0.message = nil }
+        Task {
+            await EndpointResolver.shared.invalidate(profile.id)
+            await perform(id: taskID, entry: entry, profile: profile)
+        }
     }
 
     private func perform(id: UUID, entry: RemoteEntry, profile: ServerProfile) async {
         // 目标路径在重试间必须一致（断点续传靠同名的 .part 文件）
-        let target = downloadDestination(name: entry.name)
+        let target: URL
+        if let saved = tasks.first(where: { $0.id == id })?.destination {
+            target = saved
+        } else {
+            let t = downloadDestination(name: entry.name)
+            update(id) { $0.destination = t }
+            target = t
+        }
         let maxAttempts = 3
         for attempt in 1...maxAttempts {
             update(id) { $0.status = .running }
@@ -1017,6 +1032,8 @@ final class DownloadManager: ObservableObject {
                     return
                 } catch {
                     if bg != .invalid { UIApplication.shared.endBackgroundTask(bg) }
+                    // 网络出错：清掉端点缓存，下次重试重新探测（WiFi↔蜂窝切换后能立即恢复）
+                    await EndpointResolver.shared.invalidate(profile.id)
                     if attempt == maxAttempts {
                         update(id) { $0.status = .failed; $0.message = "下载失败（已重试 \(maxAttempts) 次）：" + error.localizedDescription }
                         return
@@ -1025,10 +1042,15 @@ final class DownloadManager: ObservableObject {
                     try? await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000)
                 }
             } else {
+                await EndpointResolver.shared.invalidate(profile.id)
                 if attempt == maxAttempts {
-                    update(id) { $0.status = .failed; $0.message = "无法连接服务器（LAN/公网都不通）" }
+                    let hint = profile.publicURL.isEmpty
+                        ? "无法连接服务器（LAN 不通；未配置公网地址，蜂窝下无法连接）"
+                        : "无法连接服务器（LAN/公网都不通，检查 Wi‑Fi 或蜂窝网络）"
+                    update(id) { $0.status = .failed; $0.message = hint }
                     return
                 }
+                update(id) { $0.message = "连不上服务器，\(attempt * 2) 秒后重试…" }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }

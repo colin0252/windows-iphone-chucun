@@ -5,12 +5,13 @@ struct ResolvedEndpoint {
     let isLAN: Bool
 }
 
-/// 端点探测：优先 LAN（1 秒超时），失败再试公网（8 秒）；结果缓存 30 秒。
+/// 端点探测：优先 LAN（1 秒超时），失败再试公网（8 秒）。
+/// 只缓存“成功”的结果（30 秒）；失败不缓存 —— 否则网络刚切（WiFi↔蜂窝）时会连续 30 秒全失败。
 actor EndpointResolver {
     static let shared = EndpointResolver()
 
     private struct CacheEntry {
-        let endpoint: ResolvedEndpoint?
+        let endpoint: ResolvedEndpoint
         let date: Date
     }
 
@@ -22,12 +23,20 @@ actor EndpointResolver {
             return entry.endpoint
         }
         let result = await probe(profile)
-        cache[profile.id] = CacheEntry(endpoint: result, date: Date())
+        if let result {
+            cache[profile.id] = CacheEntry(endpoint: result, date: Date())
+        } else {
+            cache[profile.id] = nil
+        }
         return result
     }
 
     func invalidate(_ id: UUID) {
         cache[id] = nil
+    }
+
+    func invalidateAll() {
+        cache.removeAll()
     }
 
     private func probe(_ profile: ServerProfile) async -> ResolvedEndpoint? {
